@@ -1,5 +1,36 @@
 use std::env;
 
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    #[error("{0} requires a value")]
+    MissingValue(String),
+    #[error("unknown option '{0}'\n\n{usage}", usage = USAGE)]
+    UnknownOption(String),
+    #[error(
+        "--tor-reverse and --psiphon-reverse both want to carry the tunnel; pick one, or put the \
+         other inside it with --tor or --psiphon"
+    )]
+    TwoTunnelCarriers,
+    #[error(
+        "tor carries tcp only and warp's wireguard endpoints answer on udp alone, so {0} can \
+         never be reached through tor; use --masque or --gool, which this mode runs over \
+         http/2, or put tor inside the tunnel instead with --tor"
+    )]
+    UdpOverTor(String),
+    #[error(
+        "psiphon carries tcp only and warp's wireguard endpoints answer on udp alone, so {0} can \
+         never be reached through psiphon; use --masque or --gool, which this mode runs over \
+         http/2, or put psiphon inside the tunnel instead with --psiphon"
+    )]
+    UdpOverPsiphon(String),
+    #[error("--bind {0} is not an address and port aether can listen on, such as 127.0.0.1:1819")]
+    BadListen(String),
+    #[error("--register takes masque, wg, gool, gool-classic, mim or all, not '{0}'")]
+    UnknownRegistration(String),
+    #[error("--tor-reverse and --psiphon-reverse both want to carry the registration; pick one")]
+    TwoRegistrationCarriers,
+}
+
 const USAGE: &str = "\
 Aether — a censorship circumvention client. It finds a way out of a filtered
 network, opens an encrypted tunnel, and serves it as a local SOCKS5 proxy.
@@ -139,8 +170,10 @@ MASQUE transport:
 TLS:
   the TLS handshakes of the tunnel and its setup, MASQUE over HTTP/2 and HTTP/3,
   the calls to the WARP API and the DoH lookup of --ech-dns, have Chrome's
-  fingerprint as BoringSSL writes it, with what these change; certificates go
-  unchecked, but for the MASQUE gateway's with --team or --tls-verify
+  fingerprint as BoringSSL writes it, with what these change. The Zero Trust
+  sign-in and the bridge fetches check the server's certificate against the
+  system's roots; with --team or --tls-verify, the WARP API calls and the DoH
+  lookup do too, and the MASQUE gateway's is held to aether's pins
   --masque-sni <name>      the server name the MASQUE handshakes, over HTTP/3 and
                            HTTP/2, put in their ClientHello (default
                            www.cloudflare.com; the WARP client sends
@@ -149,8 +182,13 @@ TLS:
                            cloudflareaccess.com. With --ech it is the name
                            inside the encrypted ClientHello
   --tls-verify             hold the certificate of the MASQUE gateway to the
-                           pins aether carries (on by default with --team;
-                           AETHER_TLS_VERIFY=0 turns it off)
+                           pins aether carries, and check the WARP API's and
+                           the DoH lookup's against the system's roots (on by
+                           default with --team; AETHER_TLS_VERIFY=0 turns it
+                           off)
+  --insecure               skip the root checks: of the Zero Trust sign-in, the
+                           bridge fetches, the WARP API calls and the DoH
+                           lookup. The MASQUE gateway stays pinned
   --ech <auto|base64>      enable Encrypted Client Hello on the MASQUE handshakes
                            and the calls to the WARP API, with the key looked up
                            (auto) or given in base64; without a key it can
@@ -288,6 +326,8 @@ Tor:
                            <config>-psiphon beside the identity file)
   --psiphon-bin <path>     the psiphon-tunnel-core binary to run, when it is not
                            next to aether, in ./pt, or on PATH
+  --native-lib-dir <dir>   Android nativeLibraryDir searched for libpsiphon.so
+                           and liblyrebird.so before writable paths
   --psiphon-server-entries <path>
                            a file of server entries psiphon starts with, in the
                            form the remote list unpacks to, so that the first
@@ -419,6 +459,7 @@ Environment variables:
   AETHER_PSIPHON_REGION            --psiphon-region
   AETHER_PSIPHON_DIR               --psiphon-dir
   AETHER_PSIPHON_BIN               --psiphon-bin
+  AETHER_NATIVE_LIB_DIR            --native-lib-dir
   AETHER_PSIPHON_SERVER_ENTRIES    --psiphon-server-entries
   AETHER_PSIPHON_READY_SECS        how long to wait for psiphon to tunnel (180)
   AETHER_TOR_DIR                   --tor-dir
@@ -461,6 +502,7 @@ Environment variables:
   AETHER_MASQUE_H2_FRAGMENT_DELAY  --fragment-delay
   AETHER_MASQUE_SNI                --masque-sni
   AETHER_TLS_VERIFY                --tls-verify (on by default with --team)
+  AETHER_INSECURE                  1 for --insecure
   AETHER_ECH                       --ech
   AETHER_ECH_DNS                   --ech-dns
   AETHER_ECH_DOMAIN                --ech-domain
@@ -561,9 +603,8 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
         macro_rules! next_value {
             () => {{
                 i += 1;
-                args.get(i).ok_or_else(|| {
-                    crate::error::AetherError::Other(format!("{arg} requires a value"))
-                })?
+                args.get(i)
+                    .ok_or_else(|| CliError::MissingValue(arg.to_string()))?
             }};
         }
 
@@ -608,6 +649,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--psiphon-cdn-sets" => set("AETHER_PSIPHON_CDN_SETS", next_value!()),
             "--psiphon-dir" => set("AETHER_PSIPHON_DIR", next_value!()),
             "--psiphon-bin" => set("AETHER_PSIPHON_BIN", next_value!()),
+            "--native-lib-dir" => set("AETHER_NATIVE_LIB_DIR", next_value!()),
             "--psiphon-server-entries" => set("AETHER_PSIPHON_SERVER_ENTRIES", next_value!()),
             "--mark" => set("AETHER_MARK", next_value!()),
             "--exit-loc" => set("AETHER_EXIT_LOC", next_value!()),
@@ -728,14 +770,13 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--disable-session-ticket" => set("AETHER_DISABLE_SESSION_TICKET", "1"),
             "--disable-extension-permutation" => set("AETHER_DISABLE_EXTENSION_PERMUTATION", "1"),
             "--tls-verify" => set("AETHER_TLS_VERIFY", "1"),
+            "--insecure" => set("AETHER_INSECURE", "1"),
             "--perf" => set("AETHER_PERF_PROFILE", next_value!()),
             "--log-level" => set("AETHER_LOG_LEVEL", next_value!()),
             "--verbose" => set("AETHER_LOG_LEVEL", "debug"),
 
             other => {
-                return Err(crate::error::AetherError::Other(format!(
-                    "unknown option '{other}'\n\n{USAGE}"
-                )));
+                return Err(CliError::UnknownOption(other.to_string()).into());
             }
         }
 
@@ -746,14 +787,14 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 }
 
 fn set(key: &str, value: &str) {
-    std::env::set_var(key, value);
+    crate::settings::set(key, value);
 }
 
 fn append(key: &str, value: &str) {
-    match std::env::var(key) {
+    match crate::settings::var(key) {
         Ok(existing) if !existing.trim().is_empty() => {
-            std::env::set_var(key, format!("{existing};{value}"))
+            crate::settings::set(key, format!("{existing};{value}"))
         }
-        _ => std::env::set_var(key, value),
+        _ => crate::settings::set(key, value),
     }
 }

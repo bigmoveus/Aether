@@ -60,23 +60,29 @@ pub const CDN_ANYCAST_POOL: &[&str] = &[
 
 pub const QUIC_PORT: u16 = 443;
 
-/// SHA-256 SPKI hashes of Cloudflare MASQUE edge certificates.
-/// Used for certificate pinning to prevent MITM attacks while allowing
-/// SslVerifyMode::NONE at the library level (required because Cloudflare
-/// edges serve different certs per SNI and some are self-signed).
-///
-/// Format: raw 32-byte hex (no base64, no colons).
-pub const MASQUE_PINS: &[&[u8]] = &[
-    // masque.cloudflareclient.com — self-signed by Cloudflare (2024-02-27 Self-Signed Root)
-    // Returned when SNI is empty or unrecognized
-    b"\xeb\x59\x1b\x36\xab\x26\xba\x61\x7e\x98\x37\x19\x18\xc1\x0b\xcd\xea\xe3\x74\x2d\xb6\xe7\x65\x43\xf9\x4b\xe5\x24\xdc\xe1\xd5\x55",
-    b"\x2a\x38\xb6\x9b\x25\x66\x96\xc0\x9a\x11\xfb\xf1\x47\x4f\xe3\x90\x23\x63\x63\x3a\xb0\x0d\xd9\xc2\x97\xb2\xde\x64\x9b\x72\xd7\x2e",
-    // cloudflareaccess.com — signed by Google Trust Services WE1
-    // Returned when SNI=cloudflareaccess.com
-    b"\x3f\xbb\x1d\x74\x52\xd3\x2b\x38\x81\xeb\x4b\x5d\x48\x42\x14\x45\xb6\xb9\xd8\xf5\x22\x59\x59\xf0\x33\x53\x2d\x50\x26\x37\xb0\x40",
-    // SRP: Let's Encrypt YE2 (intermediate) — most edges now serve an
-    // LE-issued leaf for SNI=consumer-masque.cloudflareclient.com; the leaf
-    // rotates quarterly, so pins are matched against the whole chain (tls.rs).
-    // YE2 expires 2028-09-02.
-    b"\xb3\xfb\x5d\x00\xe9\x94\xcd\xdf\x2c\xc9\xa4\xee\xa9\xf8\x06\xbc\x57\x27\xe8\x3c\xc0\xe4\x29\x9b\xf9\x56\xf2\xd5\x24\xfe\x53\x76",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pin {
+    pub name: &'static str,
+    pub spki_sha256: [u8; 32],
+}
+
+pub const MASQUE_PINS: &[Pin] = &[
+    Pin {
+        name: "masque.cloudflareclient.com, self-signed, served for an empty or unknown name",
+        spki_sha256: *b"\xeb\x59\x1b\x36\xab\x26\xba\x61\x7e\x98\x37\x19\x18\xc1\x0b\xcd\xea\xe3\x74\x2d\xb6\xe7\x65\x43\xf9\x4b\xe5\x24\xdc\xe1\xd5\x55",
+    },
+    Pin {
+        name: "masque.cloudflareclient.com, the second key the same gateways serve",
+        spki_sha256: *b"\x2a\x38\xb6\x9b\x25\x66\x96\xc0\x9a\x11\xfb\xf1\x47\x4f\xe3\x90\x23\x63\x63\x3a\xb0\x0d\xd9\xc2\x97\xb2\xde\x64\x9b\x72\xd7\x2e",
+    },
+    Pin {
+        name: "cloudflareaccess.com, issued by Google Trust Services WE1",
+        spki_sha256: *b"\x3f\xbb\x1d\x74\x52\xd3\x2b\x38\x81\xeb\x4b\x5d\x48\x42\x14\x45\xb6\xb9\xd8\xf5\x22\x59\x59\xf0\x33\x53\x2d\x50\x26\x37\xb0\x40",
+    },
+    // SRP: most edges now serve a Let's Encrypt leaf for consumer-masque.cloudflareclient.com that
+    // rotates every quarter, so this pin names the intermediate, matched anywhere in the chain (tls.rs)
+    Pin {
+        name: "Let's Encrypt YE2, the intermediate of the edges' Let's Encrypt leaf (expires 2028-09-02)",
+        spki_sha256: *b"\xb3\xfb\x5d\x00\xe9\x94\xcd\xdf\x2c\xc9\xa4\xee\xa9\xf8\x06\xbc\x57\x27\xe8\x3c\xc0\xe4\x29\x9b\xf9\x56\xf2\xd5\x24\xfe\x53\x76",
+    },
 ];

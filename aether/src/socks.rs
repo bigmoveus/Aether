@@ -10,16 +10,70 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::error::{AetherError, Result};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SocksError {
+    #[error("the {kind} listener cannot use {listen}: {reason}")]
+    Bind {
+        kind: String,
+        listen: SocketAddr,
+        reason: String,
+    },
+    #[error("the client did not finish the socks5 handshake in time")]
+    HandshakeTimeout,
+    #[error("unsupported socks command")]
+    UnsupportedCommand,
+    #[error("bad socks version")]
+    BadVersion,
+    #[error("bad greeting version")]
+    BadGreeting,
+    #[error("bad atyp")]
+    BadAddressType,
+    #[error("only connect and udp associate are carried on this listener")]
+    NotCarried,
+    #[error("{0} does not exist")]
+    NoSuchName(String),
+    #[error("no A or AAAA record for {0}")]
+    NoRecord(String),
+    #[error("dns timeout")]
+    DnsTimeout,
+    #[error("dns channel closed")]
+    DnsClosed,
+    #[error("dns timeout from {0}")]
+    DnsTimeoutFrom(SocketAddr),
+    #[error("{host}:{port}: {reason}")]
+    Unreachable {
+        host: String,
+        port: u16,
+        reason: String,
+    },
+    #[error("gateway {0} did not accept a connection")]
+    GatewayNotAccepting(SocketAddr),
+    #[error("gateway {0} did not answer in time")]
+    GatewaySilent(SocketAddr),
+    #[error("gateway {0} closed the connection")]
+    GatewayClosed(SocketAddr),
+    #[error("gateway {0} sent a malformed response")]
+    GatewayMalformed(SocketAddr),
+    #[error("gateway refused {authority}:{port} ({status})")]
+    GatewayRefused {
+        authority: String,
+        port: u16,
+        status: String,
+    },
+    #[error("gateway {0} sent an oversized response head")]
+    GatewayOversized(SocketAddr),
+}
 use crate::netstack::{StackHandle, TcpSender, UdpSender};
 use crate::routing::{Action, Host, RuleSet};
 
-const VER: u8 = 0x05;
-const CMD_CONNECT: u8 = 0x01;
-const CMD_UDP_ASSOCIATE: u8 = 0x03;
-const ATYP_V4: u8 = 0x01;
-const ATYP_DOMAIN: u8 = 0x03;
-const ATYP_V6: u8 = 0x04;
-const REP_OK: u8 = 0x00;
+pub(crate) const VER: u8 = 0x05;
+pub(crate) const CMD_CONNECT: u8 = 0x01;
+pub(crate) const CMD_UDP_ASSOCIATE: u8 = 0x03;
+pub(crate) const ATYP_V4: u8 = 0x01;
+pub(crate) const ATYP_DOMAIN: u8 = 0x03;
+pub(crate) const ATYP_V6: u8 = 0x04;
+pub(crate) const REP_OK: u8 = 0x00;
 const REP_GENERAL: u8 = 0x01;
 const REP_NOT_ALLOWED: u8 = 0x02;
 const REP_NOT_SUPPORTED: u8 = 0x07;
@@ -149,10 +203,11 @@ pub fn dialable(bound: SocketAddr) -> SocketAddr {
 /// bind says.
 pub async fn bind_listener(kind: &str, listen: SocketAddr, flag: &str) -> Result<TcpListener> {
     TcpListener::bind(listen).await.map_err(|error| {
-        AetherError::Other(format!(
-            "the {kind} listener cannot use {listen}: {error}{}",
-            bind_hint(&error, flag)
-        ))
+        AetherError::from(SocksError::Bind {
+            kind: kind.to_string(),
+            listen,
+            reason: format!("{error}{}", bind_hint(&error, flag)),
+        })
     })
 }
 
@@ -199,7 +254,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_WARN_EVERY: Duration = Duration::from_secs(10);
 
 fn client_limit() -> usize {
-    if let Some(limit) = std::env::var("AETHER_MAX_CLIENTS")
+    if let Some(limit) = crate::settings::var("AETHER_MAX_CLIENTS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&v| v > 0)
@@ -445,9 +500,7 @@ fn failed_while_queued(code: i32) -> bool {
 async fn handle_client(mut sock: TcpStream, stack: StackHandle, bind_ip: IpAddr) -> Result<()> {
     let (cmd, target, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_request(&mut sock))
         .await
-        .map_err(|_| {
-            AetherError::Other("the client did not finish the socks5 handshake in time".into())
-        })??;
+        .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
 
     log::debug!("[srp] client cmd={} target={:?}:{}", cmd, target, port);
     match cmd {
@@ -459,7 +512,7 @@ async fn handle_client(mut sock: TcpStream, stack: StackHandle, bind_ip: IpAddr)
         CMD_UDP_ASSOCIATE => handle_udp_associate(sock, stack, bind_ip, target, port).await,
         _ => {
             reply(&mut sock, REP_NOT_SUPPORTED).await?;
-            Err(AetherError::Other("unsupported socks command".into()))
+            Err(AetherError::from(SocksError::UnsupportedCommand))
         }
     }
 }
@@ -470,7 +523,7 @@ async fn read_request(sock: &mut TcpStream) -> Result<(u8, Target, u16)> {
     let mut head = [0u8; 4];
     sock.read_exact(&mut head).await?;
     if head[0] != VER {
-        return Err(AetherError::Other("bad socks version".into()));
+        return Err(AetherError::from(SocksError::BadVersion));
     }
 
     let (target, port) = read_target(sock, head[3]).await?;
@@ -481,7 +534,7 @@ async fn handshake(sock: &mut TcpStream) -> Result<()> {
     let mut prefix = [0u8; 2];
     sock.read_exact(&mut prefix).await?;
     if prefix[0] != VER {
-        return Err(AetherError::Other("bad greeting version".into()));
+        return Err(AetherError::from(SocksError::BadGreeting));
     }
     let nmethods = prefix[1] as usize;
     let mut methods = vec![0u8; nmethods];
@@ -509,7 +562,7 @@ async fn read_target(sock: &mut TcpStream, atyp: u8) -> Result<(Target, u16)> {
             sock.read_exact(&mut name).await?;
             Target::Domain(String::from_utf8_lossy(&name).to_string())
         }
-        _ => return Err(AetherError::Other("bad atyp".into())),
+        _ => return Err(AetherError::from(SocksError::BadAddressType)),
     };
 
     let mut port = [0u8; 2];
@@ -567,12 +620,10 @@ async fn resolve_preferring_v4(
 ) -> Result<IpAddr> {
     match dns_exchange(sender, from_stack, name, QTYPE_A).await? {
         DnsAnswer::Found(ip) => Ok(ip),
-        DnsAnswer::NoSuchName => Err(AetherError::Other(format!("{name} does not exist"))),
+        DnsAnswer::NoSuchName => Err(AetherError::from(SocksError::NoSuchName(name.to_string()))),
         DnsAnswer::NoRecord => match dns_exchange(sender, from_stack, name, QTYPE_AAAA).await? {
             DnsAnswer::Found(ip) => Ok(ip),
-            _ => Err(AetherError::Other(format!(
-                "no A or AAAA record for {name}"
-            ))),
+            _ => Err(AetherError::from(SocksError::NoRecord(name.to_string()))),
         },
     }
 }
@@ -584,7 +635,7 @@ enum DnsAnswer {
 }
 
 pub(crate) fn resolver_addresses() -> Vec<SocketAddr> {
-    let configured = std::env::var("AETHER_DNS").unwrap_or_default();
+    let configured = crate::settings::var("AETHER_DNS").unwrap_or_default();
     let mut servers: Vec<SocketAddr> = Vec::new();
 
     for token in configured.split([',', ' ', ';']) {
@@ -618,10 +669,10 @@ async fn dns_exchange(
     name: &str,
     qtype: u16,
 ) -> Result<DnsAnswer> {
-    let mut last = AetherError::Other("dns timeout".into());
+    let mut last = AetherError::from(SocksError::DnsTimeout);
 
     for server in resolver_addresses() {
-        let (query, id) = build_dns_query(name, qtype);
+        let (query, id) = crate::dns::build_query(name, qtype);
         if let Err(error) = sender.send_to(server, query).await {
             last = error;
             continue;
@@ -632,9 +683,9 @@ async fn dns_exchange(
         loop {
             let resp = match tokio::time::timeout_at(deadline, from_stack.recv()).await {
                 Ok(Some(resp)) => resp,
-                Ok(None) => return Err(AetherError::Other("dns channel closed".into())),
+                Ok(None) => return Err(AetherError::from(SocksError::DnsClosed)),
                 Err(_) => {
-                    last = AetherError::Other(format!("dns timeout from {server}"));
+                    last = AetherError::from(SocksError::DnsTimeoutFrom(server));
                     break;
                 }
             };
@@ -661,23 +712,6 @@ const RCODE_NXDOMAIN: u8 = 3;
 
 fn dns_rcode(resp: &[u8]) -> Option<u8> {
     resp.get(3).map(|flags| flags & 0x0f)
-}
-
-fn build_dns_query(name: &str, qtype: u16) -> (Vec<u8>, u16) {
-    let mut q = Vec::with_capacity(32 + name.len());
-    let id: u16 = rand::random();
-    q.extend_from_slice(&id.to_be_bytes());
-    q.extend_from_slice(&[0x01, 0x00]);
-    q.extend_from_slice(&[0x00, 0x01]);
-    q.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    for label in name.split('.') {
-        q.push(label.len() as u8);
-        q.extend_from_slice(label.as_bytes());
-    }
-    q.push(0x00);
-    q.extend_from_slice(&qtype.to_be_bytes());
-    q.extend_from_slice(&[0x00, 0x01]);
-    (q, id)
 }
 
 pub(crate) fn dns_response_matches(
@@ -800,13 +834,13 @@ fn decide_route(set: &RuleSet, target: &Target, sniffed: Option<&str>, port: u16
 
 fn sniff_enabled() -> bool {
     !matches!(
-        std::env::var("AETHER_ROUTE_SNIFF").as_deref(),
+        crate::settings::var("AETHER_ROUTE_SNIFF").as_deref(),
         Ok("0") | Ok("off") | Ok("false")
     )
 }
 
 fn sniff_window() -> Duration {
-    let ms = std::env::var("AETHER_ROUTE_SNIFF_MS")
+    let ms = crate::settings::var("AETHER_ROUTE_SNIFF_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|&value| value > 0)
@@ -881,6 +915,10 @@ async fn handle_connect(
             };
             match open_through_gateway(&stack, proxy, &authority, port).await {
                 Ok(conn) => conn,
+                Err(refused @ AetherError::Socks(SocksError::GatewayRefused { .. })) => {
+                    let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                    return Err(refused);
+                }
                 Err(e) => {
                     retire_gateway(&e.to_string());
                     let ip = match resolve(&stack, target).await {
@@ -945,6 +983,7 @@ async fn handle_connect(
     Ok(())
 }
 
+#[cfg(feature = "tor")]
 pub(crate) async fn serve_connector<F, Fut, S>(
     listener: TcpListener,
     kind: &'static str,
@@ -970,6 +1009,7 @@ where
     .await
 }
 
+#[cfg(feature = "tor")]
 async fn serve_one_through<F, Fut, S>(mut sock: TcpStream, connect: F) -> Result<()>
 where
     F: Fn(String, u16) -> Fut + Clone + Send + Sync + 'static,
@@ -978,9 +1018,7 @@ where
 {
     let (cmd, target, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_request(&mut sock))
         .await
-        .map_err(|_| {
-            AetherError::Other("the client did not finish the socks5 handshake in time".into())
-        })??;
+        .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
 
     if cmd == CMD_UDP_ASSOCIATE {
         return handle_udp_over_connector(sock, connect, target).await;
@@ -988,9 +1026,7 @@ where
 
     if cmd != CMD_CONNECT {
         let _ = reply(&mut sock, REP_NOT_SUPPORTED).await;
-        return Err(AetherError::Other(
-            "only connect and udp associate are carried on this listener".into(),
-        ));
+        return Err(AetherError::from(SocksError::NotCarried));
     }
 
     let host = match &target {
@@ -1006,15 +1042,23 @@ where
         }
         Err(error) => {
             let _ = reply(&mut sock, REP_GENERAL).await;
-            Err(AetherError::Other(format!("{host}:{port}: {error}")))
+            Err(AetherError::from(SocksError::Unreachable {
+                host: host.to_string(),
+                port,
+                reason: error.to_string(),
+            }))
         }
     }
 }
 
+#[cfg(feature = "tor")]
 const DNS_PORT: u16 = 53;
+#[cfg(feature = "tor")]
 const DNS_OVER_TCP_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(feature = "tor")]
 const DNS_MAX_IN_FLIGHT: usize = 32;
 
+#[cfg(feature = "tor")]
 async fn dns_over_stream<S>(mut stream: S, query: Vec<u8>) -> std::io::Result<Vec<u8>>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin,
@@ -1036,6 +1080,7 @@ where
     Ok(answer)
 }
 
+#[cfg(feature = "tor")]
 async fn handle_udp_over_connector<F, Fut, S>(
     mut sock: TcpStream,
     connect: F,
@@ -1148,6 +1193,7 @@ where
     Ok(())
 }
 
+#[cfg(feature = "tor")]
 pub(crate) async fn relay_generic<A, B>(client: A, remote: B, linger: Duration)
 where
     A: AsyncRead + AsyncWrite + Send + Unpin,
@@ -1177,7 +1223,7 @@ where
 const RELAY_CHUNK: usize = 16384;
 
 pub(crate) fn half_close_linger() -> Duration {
-    let secs = std::env::var("AETHER_HALF_CLOSE_SECS")
+    let secs = crate::settings::var("AETHER_HALF_CLOSE_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -1472,9 +1518,7 @@ async fn open_through_gateway(
 ) -> Result<GatewayChannel> {
     let conn = tokio::time::timeout(GATEWAY_PROBE_TIMEOUT, stack.open_tcp(proxy))
         .await
-        .map_err(|_| {
-            AetherError::Other(format!("gateway {proxy} did not accept a connection"))
-        })??;
+        .map_err(|_| AetherError::from(SocksError::GatewayNotAccepting(proxy)))??;
     let (sender, mut from_stack) = conn.into_split();
 
     sender.send(build_proxy_connect(authority, port)).await?;
@@ -1483,15 +1527,14 @@ async fn open_through_gateway(
     loop {
         let chunk = tokio::time::timeout(GATEWAY_PROBE_TIMEOUT, from_stack.recv())
             .await
-            .map_err(|_| AetherError::Other(format!("gateway {proxy} did not answer in time")))?
-            .ok_or_else(|| AetherError::Other(format!("gateway {proxy} closed the connection")))?;
+            .map_err(|_| AetherError::from(SocksError::GatewaySilent(proxy)))?
+            .ok_or_else(|| AetherError::from(SocksError::GatewayClosed(proxy)))?;
 
         head.extend_from_slice(&chunk);
 
         if let Some(at) = find_head_end(&head) {
-            let accepted = proxy_connect_succeeded(&head).ok_or_else(|| {
-                AetherError::Other(format!("gateway {proxy} sent a malformed response"))
-            })?;
+            let accepted = proxy_connect_succeeded(&head)
+                .ok_or_else(|| AetherError::from(SocksError::GatewayMalformed(proxy)))?;
 
             if !accepted {
                 let status = String::from_utf8_lossy(&head[..at])
@@ -1501,9 +1544,11 @@ async fn open_through_gateway(
                     .trim()
                     .to_string();
                 sender.close().await;
-                return Err(AetherError::Other(format!(
-                    "gateway refused {authority}:{port} ({status})"
-                )));
+                return Err(AetherError::from(SocksError::GatewayRefused {
+                    authority: authority.to_string(),
+                    port,
+                    status: status.to_string(),
+                }));
             }
 
             return Ok((sender, from_stack, head[at..].to_vec()));
@@ -1511,9 +1556,7 @@ async fn open_through_gateway(
 
         if head.len() > GATEWAY_HEAD_LIMIT {
             sender.close().await;
-            return Err(AetherError::Other(format!(
-                "gateway {proxy} sent an oversized response head"
-            )));
+            return Err(AetherError::from(SocksError::GatewayOversized(proxy)));
         }
     }
 }
@@ -2315,9 +2358,36 @@ mod tests {
     }
 
     #[test]
-    fn build_dns_query_reports_the_id_it_wrote() {
-        let (query, id) = build_dns_query("example.com", QTYPE_A);
-        assert_eq!(u16::from_be_bytes([query[0], query[1]]), id);
+    fn socks_errors_read_as_they_did_before_they_had_a_type() {
+        let detail = |error: SocksError| AetherError::from(error).detail();
+        let proxy: SocketAddr = "10.0.0.1:443".parse().expect("an address");
+        assert_eq!(
+            detail(SocksError::GatewaySilent(proxy)),
+            "gateway 10.0.0.1:443 did not answer in time"
+        );
+        assert_eq!(
+            detail(SocksError::GatewayRefused {
+                authority: "example.com".into(),
+                port: 443,
+                status: "HTTP/1.1 403 Forbidden".into(),
+            }),
+            "gateway refused example.com:443 (HTTP/1.1 403 Forbidden)"
+        );
+        assert_eq!(
+            detail(SocksError::NoRecord("example.com".into())),
+            "no A or AAAA record for example.com"
+        );
+        assert_eq!(detail(SocksError::BadAddressType), "bad atyp");
+    }
+
+    #[test]
+    fn a_name_ending_in_a_dot_asks_the_same_question_as_without_it() {
+        let (dotted, _) = crate::dns::build_query("example.com.", QTYPE_A);
+        let (plain, _) = crate::dns::build_query("example.com", QTYPE_A);
+        assert_eq!(dotted[2..], plain[2..]);
+
+        let msg = reply(0x4242, "example.com", QTYPE_A, true);
+        assert!(dns_response_matches(&msg, 0x4242, "example.com.", QTYPE_A));
     }
 
     #[test]
@@ -2574,6 +2644,7 @@ pub async fn serve_http<L: Borrow<TcpListener>>(listener: L, stack: StackHandle)
     .await
 }
 
+#[cfg(feature = "tor")]
 pub(crate) async fn serve_http_connector<F, Fut, S>(
     listener: TcpListener,
     kind: &'static str,
@@ -2599,6 +2670,7 @@ where
     .await
 }
 
+#[cfg(feature = "tor")]
 async fn handle_http_through<F, Fut, S>(mut sock: TcpStream, connect: F) -> Result<()>
 where
     F: Fn(String, u16) -> Fut,
@@ -2662,8 +2734,9 @@ where
 
     match &request.rewritten {
         Some(line) => {
-            let rest = text.split_once("\r\n").map(|(_, tail)| tail).unwrap_or("");
-            remote.write_all(format!("{line}{rest}").as_bytes()).await?;
+            remote
+                .write_all(forwarded_head(line, &text).as_bytes())
+                .await?;
         }
         None => {
             sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -2750,6 +2823,43 @@ pub fn parse_request_line(line: &str) -> Option<HttpRequestLine> {
     })
 }
 
+fn forwarded_head(line: &str, head: &str) -> String {
+    let rest = head.split_once("\r\n").map(|(_, tail)| tail).unwrap_or("");
+    let fields: Vec<&str> = rest
+        .split("\r\n")
+        .filter(|field| !field.is_empty())
+        .collect();
+    let field_name = |field: &str| {
+        field
+            .split_once(':')
+            .map(|(name, _)| name.trim().to_string())
+    };
+    let upgrades = fields.iter().any(|field| {
+        field.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("connection")
+                && value.to_ascii_lowercase().contains("upgrade")
+        })
+    });
+    if upgrades {
+        return format!("{line}{rest}");
+    }
+
+    let mut out = String::from(line);
+    for field in fields {
+        let hop = field_name(field).is_some_and(|name| {
+            ["connection", "proxy-connection", "keep-alive"]
+                .iter()
+                .any(|hop| name.eq_ignore_ascii_case(hop))
+        });
+        if !hop {
+            out.push_str(field);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out
+}
+
 async fn read_head(sock: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
@@ -2786,6 +2896,9 @@ async fn open_tunneled(stack: &StackHandle, target: Target, port: u16) -> Result
         };
         match open_through_gateway(stack, proxy, &authority, port).await {
             Ok(conn) => return Ok(conn),
+            Err(refused @ AetherError::Socks(SocksError::GatewayRefused { .. })) => {
+                return Err(refused)
+            }
             Err(e) => retire_gateway(&e.to_string()),
         }
     }
@@ -2847,13 +2960,10 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
 
     let (sender, from_stack, leftover) = channel;
 
-    let preamble = match &request.rewritten {
-        Some(line) => {
-            let rest = text.split_once("\r\n").map(|(_, tail)| tail).unwrap_or("");
-            Some(format!("{line}{rest}").into_bytes())
-        }
-        None => None,
-    };
+    let preamble = request
+        .rewritten
+        .as_deref()
+        .map(|line| forwarded_head(line, &text).into_bytes());
 
     if request.rewritten.is_none() {
         sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -2914,9 +3024,8 @@ async fn relay_http_direct(
     match &request.rewritten {
         Some(line) => {
             let text = String::from_utf8_lossy(head).to_string();
-            let rest = text.split_once("\r\n").map(|(_, tail)| tail).unwrap_or("");
             upstream
-                .write_all(format!("{line}{rest}").as_bytes())
+                .write_all(forwarded_head(line, &text).as_bytes())
                 .await?;
         }
         None => {
@@ -2934,7 +3043,7 @@ async fn relay_http_direct(
 
 #[cfg(test)]
 mod http_proxy_tests {
-    use super::{parse_authority, parse_request_line, read_head};
+    use super::{forwarded_head, parse_authority, parse_request_line, read_head};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -3006,6 +3115,27 @@ mod http_proxy_tests {
     fn a_connect_request_without_a_port_defaults_to_https() {
         let parsed = parse_request_line("CONNECT example.com HTTP/1.1").expect("parsed");
         assert_eq!(parsed.port, 443);
+    }
+
+    #[test]
+    fn a_forwarded_request_asks_the_origin_to_close_after_its_answer() {
+        let head = "GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n\
+                    Proxy-Connection: Keep-Alive\r\nConnection: keep-alive\r\n\
+                    Keep-Alive: timeout=5\r\nAccept: */*\r\n\r\n";
+        assert_eq!(
+            forwarded_head("GET /a HTTP/1.1\r\n", head),
+            "GET /a HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn a_forwarded_upgrade_keeps_its_connection_fields() {
+        let head = "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\n\
+                    Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        assert_eq!(
+            forwarded_head("GET /ws HTTP/1.1\r\n", head),
+            "GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        );
     }
 
     #[test]
@@ -3121,7 +3251,7 @@ mod sniff_route_tests {
 
     #[tokio::test]
     async fn a_server_speaks_first_protocol_survives_the_sniff_window() {
-        std::env::set_var("AETHER_ROUTE_SNIFF_MS", "50");
+        crate::settings::set("AETHER_ROUTE_SNIFF_MS", "50");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
 
@@ -3132,7 +3262,7 @@ mod sniff_route_tests {
 
         let (mut server, _) = listener.accept().await.unwrap();
         let head = read_sniff_head(&mut server).await;
-        std::env::remove_var("AETHER_ROUTE_SNIFF_MS");
+        crate::settings::remove("AETHER_ROUTE_SNIFF_MS");
 
         assert_eq!(
             head,
@@ -3158,14 +3288,14 @@ mod sniff_route_tests {
 
     #[test]
     fn sniffing_is_on_unless_it_is_turned_off() {
-        std::env::remove_var("AETHER_ROUTE_SNIFF");
+        crate::settings::remove("AETHER_ROUTE_SNIFF");
         assert!(sniff_enabled());
-        std::env::set_var("AETHER_ROUTE_SNIFF", "0");
+        crate::settings::set("AETHER_ROUTE_SNIFF", "0");
         assert!(!sniff_enabled());
-        std::env::set_var("AETHER_ROUTE_SNIFF", "off");
+        crate::settings::set("AETHER_ROUTE_SNIFF", "off");
         assert!(!sniff_enabled());
-        std::env::set_var("AETHER_ROUTE_SNIFF", "1");
+        crate::settings::set("AETHER_ROUTE_SNIFF", "1");
         assert!(sniff_enabled());
-        std::env::remove_var("AETHER_ROUTE_SNIFF");
+        crate::settings::remove("AETHER_ROUTE_SNIFF");
     }
 }

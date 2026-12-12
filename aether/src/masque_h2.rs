@@ -13,6 +13,12 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::consts;
 use crate::error::{AetherError, Result};
+
+#[derive(Debug, thiserror::Error)]
+pub enum H2Error {
+    #[error("h2 verify timeout")]
+    VerifyTimeout,
+}
 use crate::fragment::{FragmentConfig, FragmentingStream};
 use crate::masque::{self, Capsule, CapsuleParser};
 use crate::quic::{AssignedAddr, Control, Internals};
@@ -87,7 +93,7 @@ pub struct H2TunnelConfig {
     pub local_ipv4: Ipv4Addr,
     pub quiet: bool,
     pub pin_endpoint: bool,
-    pub expected_pins: Vec<Vec<u8>>,
+    pub expected_pins: &'static [crate::consts::Pin],
     /// The ECHConfigList the handshake offers: the session's, see `tls::session_ech`, or
     /// none, as on the inner hop of masque-in-masque, which rides inside the outer one.
     pub ech_config_list: Option<Vec<u8>>,
@@ -101,25 +107,10 @@ fn log_or_debug(quiet: bool, msg: String) {
     }
 }
 
-fn data_check_enabled() -> bool {
-    std::env::var("AETHER_MASQUE_NO_DATA_CHECK").is_err()
-}
-
-fn validation_timeout() -> Duration {
-    let secs = std::env::var("AETHER_MASQUE_VALIDATE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .map(|v| v.min(86_400))
-        .unwrap_or(10);
-    Duration::from_secs(secs)
-}
-
-const DATA_PROBE_REQUIRED_SUCCESSES: u32 = 2;
 const DATA_PROBE_RESEND: Duration = Duration::from_millis(700);
 
 fn h2_keepalive_interval() -> Duration {
-    let secs = std::env::var("AETHER_MASQUE_H2_KEEPALIVE_SECS")
+    let secs = crate::settings::var("AETHER_MASQUE_H2_KEEPALIVE_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -129,7 +120,7 @@ fn h2_keepalive_interval() -> Duration {
 }
 
 fn h2_keepalive_timeout() -> Duration {
-    let secs = std::env::var("AETHER_MASQUE_H2_KEEPALIVE_TIMEOUT_SECS")
+    let secs = crate::settings::var("AETHER_MASQUE_H2_KEEPALIVE_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -139,7 +130,7 @@ fn h2_keepalive_timeout() -> Duration {
 }
 
 pub fn enabled() -> bool {
-    match std::env::var("AETHER_MASQUE_HTTP2") {
+    match crate::settings::var("AETHER_MASQUE_HTTP2") {
         Ok(v) => {
             let v = v.trim().to_lowercase();
             v == "1" || v == "true" || v == "h2" || v == "yes" || v == "on"
@@ -149,7 +140,7 @@ pub fn enabled() -> bool {
 }
 
 pub fn h2_peer(quic_peer: SocketAddr) -> SocketAddr {
-    if let Ok(v) = std::env::var("AETHER_MASQUE_H2_PEER") {
+    if let Ok(v) = crate::settings::var("AETHER_MASQUE_H2_PEER") {
         if let Ok(addr) = v.trim().parse::<SocketAddr>() {
             return addr;
         }
@@ -175,19 +166,13 @@ fn build_tls(cfg: &H2TunnelConfig) -> Result<boring::ssl::ConnectConfiguration> 
         .set_private_key(&key)
         .map_err(|e| AetherError::Tls(e.to_string()))?;
 
-    // Install TLS verification:
-    // pin_endpoint=true with pins: pin-based verification (SNI can be spoofed)
-    // pin_endpoint=false: SslVerifyMode::NONE (default, required for Cloudflare MASQUE edges)
-    let pin_refs: Vec<&[u8]> = cfg.expected_pins.iter().map(|p| p.as_slice()).collect();
-    tls::install_verification(&mut *builder, cfg.pin_endpoint, &pin_refs)?;
+    tls::install_verification(&mut builder, cfg.pin_endpoint, cfg.expected_pins)?;
 
     let connector = builder.build();
     let mut config = connector
         .configure()
         .map_err(|e| AetherError::Tls(e.to_string()))?;
 
-    // TLS server-certificate verification is unconditionally disabled
-    // (see tls::install_verification), so the hostname check is skipped too.
     config.set_verify_hostname(false);
     config.set_use_server_name_indication(true);
     fingerprint.prepare(&mut config, H2_ALPN)?;
@@ -210,8 +195,8 @@ fn build_connect_request(cfg: &H2TunnelConfig) -> Result<http::Request<()>> {
 
 pub async fn dial(peer: std::net::SocketAddr) -> Result<TcpStream> {
     match crate::upstream::configured() {
-        Some(proxy) => proxy.connect(peer).await,
-        None => crate::egress::tcp_connect(peer)
+        Some(proxy) if !crate::routing::is_private(peer.ip()) => proxy.connect(peer).await,
+        _ => crate::egress::tcp_connect(peer)
             .await
             .map_err(AetherError::Io),
     }
@@ -280,7 +265,7 @@ async fn connect_tls(
 
 pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Duration> {
     let start = Instant::now();
-    let data_check = data_check_enabled();
+    let data_check = masque::data_check_enabled();
 
     let attempt = async {
         let tls = connect_tls(cfg, FragmentConfig::from_env()).await?;
@@ -338,10 +323,10 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
                             let _ = recv_body.flow_control().release_capacity(chunk.len());
                             capsules.push(&chunk);
                             loop {
-                                match capsules.next() {
+                                match capsules.next_capsule() {
                                     Ok(Some(Capsule::Datagram(_))) => {
                                         probe_successes += 1;
-                                        if probe_successes >= DATA_PROBE_REQUIRED_SUCCESSES {
+                                        if probe_successes >= masque::DATA_PROBE_REQUIRED_SUCCESSES {
                                             return Ok(());
                                         }
                                         let framed = masque::encode_datagram_capsule(&probe);
@@ -374,7 +359,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
     match tokio::time::timeout(timeout, attempt).await {
         Ok(Ok(())) => Ok(start.elapsed()),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err(AetherError::Other("h2 verify timeout".into())),
+        Err(_) => Err(H2Error::VerifyTimeout.into()),
     }
 }
 
@@ -393,7 +378,7 @@ pub async fn run(
 ) -> Result<()> {
     let (outbound_rx, inbound_tx, mut ctrl_rx) = internals.into_parts();
     let quiet = cfg.quiet;
-    let data_check = data_check_enabled();
+    let data_check = masque::data_check_enabled();
     let probe_packet = masque::build_dns_probe_packet(cfg.local_ipv4);
     let mut ready_tx = ready_tx;
     let mut ready_fired = false;
@@ -503,7 +488,7 @@ pub async fn run(
         {
             log::debug!("[h2] initial data-plane probe: the send path is gone");
         }
-        validate_deadline = Some(Instant::now() + validation_timeout());
+        validate_deadline = Some(Instant::now() + masque::validation_timeout());
         log_or_debug(
             quiet,
             "[h2] validating data-plane (end-to-end probe) before exposing socks5".to_string(),
@@ -624,9 +609,9 @@ pub async fn run(
                             validate_successes += 1;
                             log::debug!(
                                 "[h2] data-plane round-trip {}/{} confirmed",
-                                validate_successes, DATA_PROBE_REQUIRED_SUCCESSES
+                                validate_successes, masque::DATA_PROBE_REQUIRED_SUCCESSES
                             );
-                            if validate_successes >= DATA_PROBE_REQUIRED_SUCCESSES {
+                            if validate_successes >= masque::DATA_PROBE_REQUIRED_SUCCESSES {
                                 ready_fired = true;
                                 validate_deadline = None;
                                 if let Some(tx) = ready_tx.take() {
@@ -744,7 +729,7 @@ fn drain_capsules(
 ) -> bool {
     let mut delivered = false;
     loop {
-        match capsules.next() {
+        match capsules.next_capsule() {
             Ok(Some(Capsule::Datagram(payload))) => {
                 let pkt = match masque::strip_datagram_context(&payload) {
                     Some(inner) => inner,
